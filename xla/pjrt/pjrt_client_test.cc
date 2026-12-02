@@ -47,6 +47,7 @@ limitations under the License.
 #include "mlir/Parser/Parser.h"
 #include "tsl/platform/statusor.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/error_spec.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
@@ -1483,6 +1484,51 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
           PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
           &unaligned_sublane.layout()));
   EXPECT_TRUE(LiteralTestUtil::Equal(src_literal, *dst_literal));
+
+  // End-to-end multi-plane chunked H2D/D2H round-trips for 64-bit and 128-bit
+  // types.
+  for (PrimitiveType type : {S64, C64, F64, C128}) {
+    SCOPED_TRACE(PrimitiveType_Name(type));
+    Shape wide_shape = ShapeUtil::MakeShape(type, {8, 8, 65, 257});
+    ASSERT_OK_AND_ASSIGN(Shape wide_device_shape,
+                         common_client->MakeDefaultShapeForMemorySpace(
+                             memory_space, wide_shape, /*layout=*/nullptr));
+    const int expected_planes = type == C128 ? 4 : 2;
+    for (bool is_h2d : {true, false}) {
+      std::shared_ptr<TransposePlan> wide_plan =
+          common_client->CreateChunkedTransposePlan(
+              is_h2d, wide_shape, /*host_byte_strides=*/std::nullopt,
+              wide_device_shape);
+      ASSERT_NE(wide_plan, nullptr);
+      EXPECT_EQ(wide_plan->NumChunkPlanes(), expected_planes);
+    }
+    ASSERT_OK_AND_ASSIGN(Literal wide_src, MakeFakeLiteral(wide_shape));
+    ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Literal> wide_dst,
+        RoundTripHostBuffer(
+            client.get(), memory_space, wide_src.untyped_data(), wide_shape,
+            /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall));
+    if (type == F64 || type == C128) {
+      EXPECT_TRUE(LiteralTestUtil::Near(wide_src, *wide_dst, ErrorSpec(1e-12)));
+    } else {
+      EXPECT_TRUE(LiteralTestUtil::Equal(wide_src, *wide_dst));
+    }
+    if (type == S64) {
+      if (absl::StatusOr<PjRtMemorySpace*> swap_space =
+              client->addressable_devices()[0]->memory_space_by_kind(
+                  SwapMemorySpace::kKind);
+          swap_space.ok()) {
+        ASSERT_OK_AND_ASSIGN(
+            std::shared_ptr<Literal> swap_dst,
+            RoundTripHostBuffer(
+                client.get(), *swap_space, wide_src.untyped_data(), wide_shape,
+                /*byte_strides=*/std::nullopt,
+                PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall));
+        EXPECT_TRUE(LiteralTestUtil::Equal(wide_src, *swap_dst));
+      }
+    }
+  }
 }
 
 class DelegatingTestMemorySpace : public PjRtMemorySpace {
