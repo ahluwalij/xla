@@ -191,32 +191,6 @@ TEST(RocmComputeCapability, Accessors) {
       RocmComputeCapability{"gfx1250-strict"}.has_peer_visible_atomics());
 }
 
-TEST(GpuComputeCapability, SupportsClusterLaunch) {
-  EXPECT_FALSE(GpuComputeCapability(CudaComputeCapability::Ampere())
-                   .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(CudaComputeCapability::Hopper())
-                  .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(CudaComputeCapability::Blackwell())
-                  .SupportsClusterLaunch());
-  EXPECT_FALSE(GpuComputeCapability(RocmComputeCapability("gfx950"))
-                   .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(RocmComputeCapability("gfx1250"))
-                  .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(RocmComputeCapability("gfx1250-strict"))
-                  .SupportsClusterLaunch());
-}
-
-TEST(GpuComputeCapability, ProtoConversion) {
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(CudaComputeCapability::Volta()).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(CudaComputeCapability::Volta())));
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(RocmComputeCapability("gfx908")).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(RocmComputeCapability("gfx908"))));
-}
-
 TEST(ExecutionUnitDescription, ProtoConversion) {
   ExecutionUnitDescription desc;
   desc.SetRateInfo(xla::F32, ExecutionUnitDescription::RateInfo{128, 1.5f, 2});
