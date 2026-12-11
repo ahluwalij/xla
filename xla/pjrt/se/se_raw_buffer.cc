@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -374,6 +375,15 @@ absl::Status ValidateChunkSlices(PjRtStreamExecutorRawBuffer* self,
   return absl::OkStatus();
 }
 
+template <typename ChunkT>
+bool ShouldStageAnyChunk(const PjRtStreamExecutorRawClient* client,
+                         absl::Span<const ChunkT> chunks) {
+  return absl::c_any_of(chunks, [client](const ChunkT& chunk) {
+    return !chunk.data.empty() && client->ShouldStageHostToDeviceTransfers(
+                                      chunk.data.data(), chunk.data.size());
+  });
+}
+
 template <typename ChunkT, typename MemcpyFn>
 absl::StatusOr<PjRtDeviceEventRef> CopyStreamExecutorChunksAndReturnEvent(
     PjRtStreamExecutorRawBuffer* self, PjRtStreamExecutorRawClient* client,
@@ -506,6 +516,11 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDeviceAndReturnEvent(
           }
         });
   }
+  if (ShouldStageAnyChunk(client_, chunks)) {
+    // Materialize now because callers defer the CopyRaw* fallback.
+    client_->MaterializeAllocationEvent(*this);
+    return std::nullopt;
+  }
   return CopyStreamExecutorChunksAndReturnEvent(
       this, client_, local_device_, local_device_->host_to_device_stream(),
       device_buffer_, chunks, std::move(dependencies),
@@ -537,6 +552,11 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHostAndReturnEvent(
             }
           }
         });
+  }
+  if (ShouldStageAnyChunk(client_, chunks)) {
+    // Materialize now because callers defer the CopyRaw* fallback.
+    client_->MaterializeAllocationEvent(*this);
+    return std::nullopt;
   }
   return CopyStreamExecutorChunksAndReturnEvent(
       this, client_, local_device_, local_device_->GetDeviceToHostStream(),
