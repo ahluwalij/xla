@@ -1368,6 +1368,7 @@ cc_library(
             ":xla_data_proto_cc",
             ":xla_proto_cc",
             "//xla/core/autotuner:backends_proto_cc",
+            "//xla/hlo/analysis/tiling:anchor_tiling_options",
             "//xla/hlo/pass:hlo_pass_filter",
             "//xla/service:collective_utils",
             "//xla/stream_executor/cuda:ptx_compiler_support",

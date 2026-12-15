@@ -39,6 +39,9 @@ using ::testing::IsEmpty;
 namespace xla {
 namespace {
 
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
+
 TEST(DebugOptions, GetDebugOptionsFromProtoAndFlags_WithEmptyProto) {
   int* pargc;
   std::vector<char*>* pargv;
@@ -850,6 +853,50 @@ TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
   ApplyLoadTimeDebugOptionsOverrides(disable_sticky, unset_target);
   EXPECT_TRUE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
   EXPECT_FALSE(unset_target.xla_gpu_experimental_nccl_window_symmetric());
+}
+
+std::pair<bool, DebugOptions> ParseExperimentalAnchorTilingOptionsFlag(
+    const std::string& value) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {"--xla_experimental_anchor_tiling_options=" +
+                                   value};
+  bool ok = tsl::Flags::Parse(args, flags);
+  return {ok, std::move(opts)};
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsEmptyFlagLeavesDefault) {
+  auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag("");
+  EXPECT_TRUE(ok);
+  EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(), IsEmpty());
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsBareKeyDefaultsToTrue) {
+  auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag("all");
+  EXPECT_TRUE(ok);
+  EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(),
+              UnorderedElementsAre(Pair("all", "true")));
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsDuplicateKeyUsesLastValue) {
+  auto [ok, opts] =
+      ParseExperimentalAnchorTilingOptionsFlag("all=true,all=false");
+  EXPECT_TRUE(ok);
+  EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(),
+              UnorderedElementsAre(Pair("all", "false")));
+}
+
+TEST(DebugOptions, ExperimentalAnchorTilingOptionsInvalidFlags) {
+  for (const std::string& value :
+       {"unknown=true", "all=invalid", "all=invalid,all=true",
+        "all=true,unknown=true", "all=true,all=invalid", "all=", "=true",
+        "all=true,"}) {
+    auto [ok, opts] = ParseExperimentalAnchorTilingOptionsFlag(value);
+    EXPECT_FALSE(ok) << value;
+    EXPECT_THAT(opts.xla_experimental_anchor_tiling_options(), IsEmpty())
+        << value;
+  }
 }
 }  // namespace
 }  // namespace xla

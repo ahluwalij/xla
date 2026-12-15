@@ -46,6 +46,35 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "anchor_tiling_options",
+    srcs = ["anchor_tiling_options.cc"],
+    hdrs = ["anchor_tiling_options.h"],
+    deps = [
+        "//xla:xla_proto_cc",
+        "//xla/tsl/util:sorted_range",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+xla_cc_test(
+    name = "anchor_tiling_options_test",
+    srcs = ["anchor_tiling_options_test.cc"],
+    deps = [
+        ":anchor_tiling_options",
+        "//xla:xla_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "tiling_util",
     srcs = ["tiling_util.cc"],
     hdrs = ["tiling_util.h"],

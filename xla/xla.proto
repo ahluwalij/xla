@@ -170,6 +170,14 @@ message DebugOptions {
   //--------------------------------------------------------------------------//
   // go/keep-sorted start
 
+  // Experimental options for XLA's anchor-based tiling.
+  //
+  // CLI flag syntax: comma-separated `key` or `key=val` entries with no spaces
+  // around commas. A bare `key` is equivalent to `key=true`.
+  //
+  // Key `all` enables all features; see
+  // `xla/hlo/analysis/tiling/anchor_tiling_options.h` for details.
+  map<string, string> xla_experimental_anchor_tiling_options = 603;
   // Allow host-to-host copy even when automatic host compute offload is
   // disabled, i.e. when xla_disable_automatic_host_compute_offload is set.
   optional bool
@@ -2195,7 +2203,7 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 603
+  // Next id: 604
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
