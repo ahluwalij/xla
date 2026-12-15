@@ -92,12 +92,14 @@ xla_cc_test(
 
 cc_library(
     name = "block_level_parameters",
+    srcs = ["block_level_parameters.cc"],
     hdrs = [
         "block_level_parameters.h",
     ],
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":xtile_config_proto_cc",
+        "@com_google_absl//absl/functional:overload",
     ],
 )
 
@@ -107,6 +109,8 @@ xla_cc_test(
     deps = [
         ":block_level_parameters",
         ":xtile_config_proto_cc",
+        "//xla/tsl/util/proto:parse_text_proto",
+        "//xla/tsl/util/proto:proto_matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )

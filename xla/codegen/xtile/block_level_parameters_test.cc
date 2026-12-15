@@ -18,13 +18,24 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <string>
+
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/tsl/util/proto/parse_text_proto.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
 
 namespace xla::xtile {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::Optional;
+using ::testing::VariantWith;
+using ::tsl::proto_testing::EqualsProto;
+using ::tsl::proto_testing::ParseTextProtoOrDie;
 using ::xla::xtile::BlockLevelFusionConfig;
 
 TEST(BlockLevelParametersTest,
@@ -122,6 +133,252 @@ TEST(BlockLevelParametersTest, DefaultKpackIsNotSetInBlockLevelFusionConfig) {
                   block_level_fusion_config)
                   .kpack,
               1);
+}
+
+TEST(BlockLevelParametersTest, TilingConfigAndTritonParametersRoundTrip) {
+  const BlockLevelFusionConfig proto = ParseTextProtoOrDie(R"pb(
+    tiling {
+      anchors {
+        instruction: "dot"
+        parallel: [ 64, 128 ]
+        sequential: [ 32 ]
+      }
+      anchors {
+        instruction: "root@0"
+        parallel: [ 64, 128 ]
+      }
+      num_tiles_per_pid: 2
+      group_size: 8
+    }
+    triton {
+      num_warps: 4
+      num_ctas: 2
+      num_stages: 3
+      is_tma_allowed: true
+      is_warp_specialization_allowed: true
+      waves_per_eu: 2
+      mfma_size: 16
+      kpack: 2
+    }
+  )pb");
+
+  // Verify proto wire serialization round-trip.
+  std::string serialized;
+  ASSERT_TRUE(proto.SerializeToString(&serialized));
+  BlockLevelFusionConfig deserialized;
+  ASSERT_TRUE(deserialized.ParseFromString(serialized));
+
+  BlockLevelParameters params =
+      BlockLevelParameters::FromBlockLevelFusionConfig(deserialized);
+  EXPECT_THAT(params.tiling, Optional(EqualsProto(proto.tiling())));
+  EXPECT_THAT(
+      params.backend_parameters,
+      Optional(VariantWith<TritonParameters>(EqualsProto(proto.triton()))));
+  EXPECT_EQ(params.num_warps, 1);
+  EXPECT_EQ(params.num_ctas, 1);
+  EXPECT_EQ(params.num_stages, 1);
+
+  EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(proto));
+}
+
+TEST(BlockLevelParametersTest, CpuParametersRoundTrip) {
+  const BlockLevelFusionConfig proto = ParseTextProtoOrDie(R"pb(
+    cpu {}
+  )pb");
+
+  BlockLevelParameters params =
+      BlockLevelParameters::FromBlockLevelFusionConfig(proto);
+  EXPECT_EQ(params.tiling, std::nullopt);
+  EXPECT_THAT(params.backend_parameters,
+              Optional(VariantWith<CpuParameters>(EqualsProto(proto.cpu()))));
+  EXPECT_EQ(params.num_warps, 1);
+  EXPECT_EQ(params.num_ctas, 1);
+  EXPECT_EQ(params.num_stages, 1);
+
+  EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(proto));
+}
+
+TEST(BlockLevelParametersTest, ToStringUnchangedForLegacyConfig) {
+  BlockLevelParameters params;
+  params.output_tile_sizes = {{18, 19}};
+  params.num_warps = 4;
+  params.num_ctas = 1;
+  params.num_stages = 2;
+
+  BlockLevelFusionConfig proto = params.ToBlockLevelFusionConfig();
+  EXPECT_FALSE(proto.has_tiling());
+  EXPECT_EQ(proto.backend_parameters_case(),
+            BlockLevelFusionConfig::BACKEND_PARAMETERS_NOT_SET);
+
+  BlockLevelParameters parsed =
+      BlockLevelParameters::FromBlockLevelFusionConfig(proto);
+  EXPECT_EQ(parsed.tiling, std::nullopt);
+  EXPECT_EQ(parsed.backend_parameters, std::nullopt);
+
+  std::string str = params.ToString();
+  EXPECT_THAT(str, HasSubstr("num_warps: 4"));
+  EXPECT_THAT(str, HasSubstr("output_tiles { sizes: 18 sizes: 19 }"));
+  EXPECT_THAT(str, HasSubstr("num_ctas: 1"));
+  EXPECT_THAT(str, HasSubstr("num_stages: 2"));
+  EXPECT_THAT(str, Not(HasSubstr("tiling")));
+  EXPECT_THAT(str, Not(HasSubstr("triton")));
+  EXPECT_THAT(str, Not(HasSubstr("cpu")));
+}
+
+TEST(BlockLevelParametersTest, TilingAndBackendParametersGateLegacyFields) {
+  {
+    BlockLevelParameters params;
+    params.output_tile_sizes = {{18, 19}};
+    params.sequential_tile_sizes = {32, 64};
+    params.num_tiles_per_pid = 4;
+    params.num_warps = 4;
+    params.num_ctas = 2;
+    params.num_stages = 3;
+    params.is_tma_allowed = true;
+    params.is_warp_specialization_allowed = true;
+    params.waves_per_eu = 2;
+    params.mfma_size = 16;
+    params.kpack = 2;
+    params.tiling = ParseTextProtoOrDie(R"pb(
+      anchors {
+        instruction: "root"
+        parallel: [ 16 ]
+      }
+    )pb");
+    params.backend_parameters =
+        ParseTextProtoOrDie<TritonParameters>(R"pb(num_warps: 8)pb");
+
+    EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(R"pb(
+                  tiling {
+                    anchors {
+                      instruction: "root"
+                      parallel: [ 16 ]
+                    }
+                  }
+                  triton { num_warps: 8 }
+                )pb"));
+  }
+
+  {
+    BlockLevelParameters params;
+    params.output_tile_sizes = {{18, 19}};
+    params.sequential_tile_sizes = {32, 64};
+    params.num_tiles_per_pid = 4;
+    params.num_warps = 4;
+    params.num_ctas = 2;
+    params.num_stages = 3;
+    params.kpack = 2;
+    params.tiling = ParseTextProtoOrDie(R"pb(
+      anchors {
+        instruction: "root"
+        parallel: [ 16 ]
+      }
+    )pb");
+
+    EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(R"pb(
+                  num_warps: 4
+                  num_ctas: 2
+                  num_stages: 3
+                  kpack: 2
+                  tiling {
+                    anchors {
+                      instruction: "root"
+                      parallel: [ 16 ]
+                    }
+                  }
+                )pb"));
+  }
+
+  {
+    BlockLevelParameters params;
+    params.output_tile_sizes = {{18, 19}};
+    params.sequential_tile_sizes = {32, 64};
+    params.num_tiles_per_pid = 4;
+    params.num_warps = 4;
+    params.num_ctas = 2;
+    params.num_stages = 3;
+    params.is_tma_allowed = true;
+    params.is_warp_specialization_allowed = true;
+    params.waves_per_eu = 2;
+    params.mfma_size = 16;
+    params.kpack = 2;
+    params.backend_parameters = CpuParameters{};
+
+    EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(R"pb(
+                  output_tiles { sizes: [ 18, 19 ] }
+                  sequential_tile_sizes: [ 32, 64 ]
+                  num_tiles_per_pid: 4
+                  cpu {}
+                )pb"));
+  }
+
+  {
+    const BlockLevelFusionConfig proto = ParseTextProtoOrDie(R"pb(
+      output_tiles { sizes: [ 18, 19 ] }
+      sequential_tile_sizes: [ 32 ]
+      num_tiles_per_pid: 4
+      num_warps: 4
+      num_ctas: 2
+      num_stages: 3
+      is_tma_allowed: true
+      is_warp_specialization_allowed: true
+      waves_per_eu: 2
+      mfma_size: 16
+      kpack: 2
+      tiling {
+        anchors {
+          instruction: "root"
+          parallel: [ 16 ]
+        }
+      }
+      triton { num_warps: 8 }
+    )pb");
+
+    BlockLevelParameters parsed =
+        BlockLevelParameters::FromBlockLevelFusionConfig(proto);
+    EXPECT_THAT(parsed.tiling, Optional(EqualsProto(proto.tiling())));
+    EXPECT_THAT(
+        parsed.backend_parameters,
+        Optional(VariantWith<TritonParameters>(EqualsProto(proto.triton()))));
+    EXPECT_THAT(parsed.output_tile_sizes, IsEmpty());
+    EXPECT_THAT(parsed.sequential_tile_sizes, IsEmpty());
+    EXPECT_EQ(parsed.num_tiles_per_pid, 1);
+    EXPECT_EQ(parsed.num_warps, 1);
+    EXPECT_EQ(parsed.num_ctas, 1);
+    EXPECT_EQ(parsed.num_stages, 1);
+    EXPECT_FALSE(parsed.is_tma_allowed);
+    EXPECT_FALSE(parsed.is_warp_specialization_allowed);
+    EXPECT_EQ(parsed.waves_per_eu, 0);
+    EXPECT_EQ(parsed.mfma_size, 0);
+    EXPECT_EQ(parsed.kpack, 1);
+  }
+}
+
+TEST(BlockLevelParametersTest, ToStringIncludesTilingAndBackendParameters) {
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      parallel: [ 16 ]
+    }
+  )pb");
+  params.backend_parameters =
+      ParseTextProtoOrDie<TritonParameters>(R"pb(num_warps: 8)pb");
+
+  EXPECT_THAT(params.ToBlockLevelFusionConfig(), EqualsProto(R"pb(
+                tiling {
+                  anchors {
+                    instruction: "root"
+                    parallel: [ 16 ]
+                  }
+                }
+                triton { num_warps: 8 }
+              )pb"));
+
+  std::string str = params.ToString();
+  EXPECT_THAT(str, HasSubstr("tiling {"));
+  EXPECT_THAT(str, HasSubstr("instruction: \"root\""));
+  EXPECT_THAT(str, HasSubstr("triton { num_warps: 8 }"));
 }
 
 }  // namespace
