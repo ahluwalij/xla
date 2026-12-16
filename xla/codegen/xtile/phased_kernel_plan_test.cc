@@ -2041,5 +2041,172 @@ INSTANTIATE_TEST_SUITE_P(
     }),
     [](const auto& info) { return info.param.name; });
 
+struct OutputPhasePlanCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int32_t max_num_blocks = 2;
+  bool batch_output_phases = true;
+  // Default budget below any tile size keeps batching rows at peel_factor = 1
+  // so only the dedicated peel-factor rows exercise the peel-factor logic.
+  int64_t max_bytes_in_flight = 1;
+  // Index into plan.steps (stage 0, barrier, stage 1, ...): 2 = stage 1.
+  size_t step_index = 2;
+  std::vector<ComputePhase> expected_phases;
+};
+
+class OutputPhaseBatchAndPeelTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<OutputPhasePlanCase> {};
+
+TEST_P(OutputPhaseBatchAndPeelTest, PlansOutputPhases) {
+  const OutputPhasePlanCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      PhasedKernelPlan plan,
+      PlanHlo(tc.hlo, tc.out_tiles,
+              {.max_num_blocks = tc.max_num_blocks,
+               .batch_output_phases = tc.batch_output_phases,
+               .max_bytes_in_flight = tc.max_bytes_in_flight}));
+  ASSERT_GT(plan.steps.size(), tc.step_index);
+  const auto& step = std::get<ComputeStep>(plan.steps[tc.step_index]);
+  ASSERT_EQ(step.phases.size(), tc.expected_phases.size());
+  for (size_t i = 0; i < tc.expected_phases.size(); ++i) {
+    SCOPED_TRACE(absl::StrCat("phase ", i));
+    EXPECT_EQ(step.phases[i].peel_factor, tc.expected_phases[i].peel_factor);
+    EXPECT_EQ(step.phases[i].node_ids, tc.expected_phases[i].node_ids);
+  }
+}
+
+// 3 outputs on 2 GPUs, each reading its own exchange: r2 (s32[64]),
+// r0 (s32[16]), r1 (f32[16,8]).
+constexpr absl::string_view kThreeExchangeOutputsHlo = R"(
+  ENTRY f {
+    p0 = s32[8] parameter(0)
+    p1 = f32[8,8] parameter(1)
+    p2 = s32[32] parameter(2)
+    b0 = s32[2,8] broadcast(p0), dimensions={1}
+    b1 = f32[2,8,8] broadcast(p1), dimensions={1,2}
+    b2 = s32[2,32] broadcast(p2), dimensions={1}
+    ld0 = s32[2,8] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8,8] custom-call(b1), custom_call_target="%1$s", backend_config=%2$s
+    ld2 = s32[2,32] custom-call(b2), custom_call_target="%1$s", backend_config=%2$s
+    r0 = s32[16] bitcast(ld0)
+    r1 = f32[16,8] bitcast(ld1)
+    r2 = s32[64] bitcast(ld2)
+    ROOT t = (s32[64], s32[16], f32[16,8]) tuple(r2, r0, r1)
+  })";
+
+// Single f32[64] output on 2 GPUs (32 f32 per GPU).
+constexpr absl::string_view kSingleOutput64Hlo = R"(
+  ENTRY f {
+    p0 = f32[32] parameter(0)
+    b0 = f32[2,32] broadcast(p0), dimensions={1}
+    ld0 = f32[2,32] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    ROOT r0 = f32[64] bitcast(ld0)
+  })";
+
+// Two chained exchanges on 2 GPUs so stage 1 holds two send nodes (nodes 1, 4).
+constexpr absl::string_view kTwoStageSendsHlo = R"(
+  ENTRY f {
+    p0 = f32[8] parameter(0)
+    b = f32[2,8] broadcast(p0), dimensions={1}
+    ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    n0 = f32[2,8] negate(ld0)
+    n1 = f32[2,8] negate(ld1)
+    x0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(n1), custom_call_target="%1$s", backend_config=%2$s
+    r0 = f32[16] bitcast(x0)
+    r1 = f32[16] bitcast(x1)
+    ROOT t = (f32[16], f32[16]) tuple(r0, r1)
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    OutputPhaseBatchAndPeelTests, OutputPhaseBatchAndPeelTest,
+    testing::ValuesIn<OutputPhasePlanCase>({
+        {.name = "DisabledLeavesPhasesUnbatched",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .batch_output_phases = false,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsDifferentTileCounts",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .expected_phases = {{.node_ids = {3, 5}}, {.node_ids = {1}}}},
+        {.name = "BatchesSameNonZeroStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {4}, {4, 8}},
+         .max_num_blocks = 4,
+         .expected_phases = {{.node_ids = {3, 5}}, {.node_ids = {1}}}},
+        {.name = "SkipsDifferentStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {8}, {8, 8}},
+         .max_num_blocks = 6,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsMismatchedGroupDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8,8] parameter(0)
+             b = f32[2,8,8] broadcast(p0), dimensions={1,2}
+             ld0 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             r0 = f32[16,8] bitcast(ld0)
+             tr1 = f32[8,2,8] transpose(ld1), dimensions={1,0,2}
+             r1 = f32[8,16] reshape(tr1)
+             r2 = f32[16,8] bitcast(ld2)
+             ROOT t = (f32[16,8], f32[8,16], f32[16,8]) tuple(r0, r1, r2)
+           })",
+                        2),
+         .out_tiles = {{8, 8}, {8, 8}, {8, 8}},
+         .expected_phases = {{.node_ids = {1, 5}}, {.node_ids = {3}}}},
+        {.name = "SkipsSendNodes",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{8}, {8}},
+         .expected_phases = {{.node_ids = {1}}, {.node_ids = {4}}}},
+        {.name = "PeelFactorAppliesToSendPhases",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{4}, {4}},
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.peel_factor = 2, .node_ids = {1}},
+                             {.peel_factor = 2, .node_ids = {4}}}},
+        {.name = "PeelFactorRoundsBudgetDownToPowerOfTwo",
+         .hlo = PeerHlo(kSingleOutput64Hlo, 2),
+         .out_tiles = {{4}},
+         .batch_output_phases = false,
+         .max_bytes_in_flight = 112,
+         .expected_phases = {{.peel_factor = 4, .node_ids = {1}}}},
+        {.name = "PeelFactorCappedByTilesPerBlockWithoutRounding",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[12] parameter(0)
+             b0 = f32[2,12] broadcast(p0), dimensions={1}
+             ld0 = f32[2,12] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT r0 = f32[24] bitcast(ld0)
+           })",
+                        2),
+         .out_tiles = {{4}},
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.peel_factor = 3, .node_ids = {1}}}},
+        {.name = "PeelFactorUsesLargestTileInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 256,
+         .expected_phases = {{.peel_factor = 2, .node_ids = {1, 3, 5}}}},
+        {.name = "PeelFactorCapCountsEveryNodeInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 1024,
+         .expected_phases = {{.peel_factor = 6, .node_ids = {1, 3, 5}}}},
+        {.name = "PeelFactorClampsToOneWhenTileExceedsBudget",
+         .hlo = PeerHlo(kSingleOutput64Hlo, 2),
+         .out_tiles = {{4}},
+         .max_bytes_in_flight = 8,
+         .expected_phases = {{.peel_factor = 1, .node_ids = {1}}}},
+    }),
+    [](const auto& info) { return info.param.name; });
+
 }  // namespace
 }  // namespace xla::xtile

@@ -313,7 +313,18 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
 //  - phase (ComputePhase): nodes sharing one set of blocks (one PeerSchedule).
 //  - stage (ComputeStep): phases running between two barriers.
 struct ComputePhase {
+  // Blocks and tiles for one node; every node in the phase uses the same.
   PeerSchedule schedule;
+  // How many tiles one block loads before storing them. Counts tiles across all
+  // nodes in the phase.
+  // Example: outputs A and B in one phase; A0 = tile 0 of A, B0 = tile 0 of B:
+  //
+  //   peel_factor = 1:  load A0, store A0, load B0, store B0, ...
+  //   peel_factor = 2:  load A0, load B0, store A0, store B0, ...
+  //
+  //  - Set on every phase (sends and outputs alike); 1 means load and store one
+  //    tile at a time.
+  int32_t peel_factor = 1;
   std::vector<int32_t> node_ids;
 };
 struct ComputeStep {
@@ -356,6 +367,14 @@ struct PhasedKernelPlan {
 // Options for BuildPhasedKernelPlan.
 struct PhasedKernelPlanOptions {
   int32_t max_num_blocks = kMaxPeerOpBlocksPerGrid;
+  // Merges output phases in a stage that share the same tile-to-block mapping
+  // into one phase at the front of the stage. Off by default.
+  // Example: outputs A (2 tiles/block), B (1), C (1) -> [{B, C}, A].
+  bool batch_output_phases = false;
+  // Most bytes one block loads before storing them.
+  // Example: 128 KB budget, 16 KB tiles -> each block loads 8 tiles, then
+  // stores them.
+  int64_t max_bytes_in_flight = 128 * 1024;
 };
 
 // Runs SchedulePhases, picks one barrier setting for the kernel, and
@@ -367,6 +386,10 @@ struct PhasedKernelPlanOptions {
 //  - Merges every edge's barrier into one setting used at every boundary
 //    (barriers of different kinds share one signal area today).
 //  - Passes on SchedulePhases and ResolveEdgeBarrier errors.
+//  - With `options.batch_output_phases`, merges eligible output phases after
+//    barriers are picked, so barrier choice never sees a merged phase.
+//  - Sets `peel_factor` on every phase (sends and outputs alike) from
+//    `options.max_bytes_in_flight`.
 absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     const PhasedKernelPlanOptions& options);
