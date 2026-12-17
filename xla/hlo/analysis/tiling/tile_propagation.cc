@@ -207,14 +207,51 @@ Tiles PropagateTileToOutputForCwiseOp(const HloInstruction& hlo,
   return {input_tile};
 }
 
+// Enforces the contiguity invariant `size == 1 || stride == 1` on `dim_tile`
+// in place. In symbolic mode it adds a new constraint and sets stride to 1.
+absl::Status EnforceUnitStride(
+    TilingSpace& tiling_space, DimTile& dim_tile,
+    ArrayRef<std::pair<SymbolicExpr, Interval>> constraints,
+    const HloInstruction& hlo) {
+  if (dim_tile.stride.IsConstantValue(1)) {
+    return absl::OkStatus();
+  }
+  dim_tile.Simplify(tiling_space, constraints);
+  if (dim_tile.stride.IsConstantValue(1)) {
+    return absl::OkStatus();
+  }
+  if (!tiling_space.IsSymbolic()) {
+    return absl::UnimplementedError(
+        absl::StrCat("Non-unit stride on ", hlo.ToString()));
+  }
+  std::optional<SymbolicExpr> remapped_stride =
+      ConvertTileExprToTileSizeExpr(dim_tile.stride, tiling_space);
+  if (!remapped_stride.has_value()) {
+    return absl::OkStatus();
+  }
+  std::optional<SymbolicExpr> remapped_size =
+      ConvertTileExprToTileSizeExpr(dim_tile.size, tiling_space);
+  if (!remapped_size.has_value()) {
+    return absl::OkStatus();
+  }
+  ConstraintExpression constraint =
+      ConstraintExpression({*remapped_size, Interval{1, 1}}) ||
+      ConstraintExpression({*remapped_stride, Interval{1, 1}});
+  constraint.Simplify();
+  tiling_space.AddConstraint(constraint);
+  dim_tile.stride = CreateSymbolicConstant(1, dim_tile.stride.GetContext());
+  return absl::OkStatus();
+}
+
 absl::Status ConstrainOrVerifyConcatenateAlignment(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
-    const OpTile& output_tile) {
+    const DimTile& concat_dim_tile,
+    ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) {
   int64_t num_operands = concatenate.operand_count();
   int64_t concat_dim = concatenate.concatenate_dimension();
 
-  SymbolicExpr offset_expr = output_tile.dim_tiles()[concat_dim].offset;
-  SymbolicExpr tile_size_expr = output_tile.dim_tiles()[concat_dim].size;
+  SymbolicExpr offset_expr = concat_dim_tile.offset;
+  SymbolicExpr tile_size_expr = concat_dim_tile.size;
 
   // We evaluate the constant part of the offset (base_offset) by setting all
   // dimension variables to 0. Then we accumulate operand sizes to locate the
@@ -423,8 +460,8 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
   // below base_offset must lie on the tile grid anchored at base_offset.
   // Operand 0's start (0) is an outer boundary handled by left-masking,
   // symmetric to the last operand's right-masking.
-  Interval relative_offset_range = ComputeExpressionRange(
-      tiling_space, relative_offset, output_tile.constraints());
+  Interval relative_offset_range =
+      ComputeExpressionRange(tiling_space, relative_offset, constraints);
   if (relative_offset_range.IsFeasible() && relative_offset_range.lower < 0) {
     if (base_operand_idx > 0 &&
         (base_offset - accumulated_offset) % tile_size != 0) {
@@ -473,22 +510,25 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
 absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
     const OpTile& output_tile) {
+  // Only tiling of the concatenate dimension is affected.
+  int64_t concat_dim = concatenate.concatenate_dimension();
+  DimTile concat_dim_tile = output_tile.dim_tiles()[concat_dim];
+  ABSL_RETURN_IF_ERROR(EnforceUnitStride(
+      tiling_space, concat_dim_tile, output_tile.constraints(), concatenate));
   ABSL_RETURN_IF_ERROR(ConstrainOrVerifyConcatenateAlignment(
-      tiling_space, concatenate, output_tile));
+      tiling_space, concatenate, concat_dim_tile, output_tile.constraints()));
   int64_t num_operands = concatenate.operand_count();
   Tiles tiles;
   tiles.reserve(num_operands);
-  // Only tiling of the concatenate dimension is affected.
-  int64_t concat_dim = concatenate.concatenate_dimension();
-  auto upper_bound = output_tile.upper_bounds()[concat_dim];
   int64_t offset = 0;
   for (const HloInstruction* operand : concatenate.operands()) {
     SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
-    dim_tiles[concat_dim].offset = dim_tiles[concat_dim].offset - offset;
+    dim_tiles[concat_dim] = concat_dim_tile;
+    dim_tiles[concat_dim].offset = concat_dim_tile.offset - offset;
     CHECK_LT(concat_dim, operand->shape().dimensions().size());
     int64_t operand_dim_size = operand->shape().dimensions(concat_dim);
     dim_tiles[concat_dim].upper_bound =
-        (upper_bound - offset).min(operand_dim_size).max(0);
+        (concat_dim_tile.upper_bound - offset).min(operand_dim_size).max(0);
     OpTile op_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
     // Operand 0 can receive left-masked tiles starting at negative offsets
     // overlapping `[0, operand_dim_size)` (e.g. from a reverse below the
@@ -502,11 +542,8 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
       if (offset_range.IsFeasible() && offset_range.lower < 0) {
         std::optional<int64_t> tile_size =
             op_tile.dim_tiles()[concat_dim].size.TryGetConstantValue();
-        std::optional<int64_t> stride =
-            op_tile.dim_tiles()[concat_dim].stride.TryGetConstantValue();
-        if (tile_size.has_value() && *tile_size >= 1 && stride.has_value() &&
-            *stride > 0) {
-          min_offset = -(*tile_size - 1) * *stride;
+        if (tile_size.has_value() && *tile_size >= 1) {
+          min_offset = -(*tile_size - 1);
         } else {
           min_offset = offset_range.lower;
         }
@@ -1829,42 +1866,6 @@ absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
                         PropagateTileForBitcastOp(tiling_space, input_tile,
                                                   input_shape, output_shape));
   return Tiles{std::move(output_tile)};
-}
-
-// Enforces the contiguity invariant `size == 1 || stride == 1` on `dim_tile`
-// in place. In symbolic mode it adds a new constraint and sets stride to 1.
-absl::Status EnforceUnitStride(
-    TilingSpace& tiling_space, DimTile& dim_tile,
-    ArrayRef<std::pair<SymbolicExpr, Interval>> constraints,
-    const HloInstruction& hlo) {
-  if (dim_tile.stride.IsConstantValue(1)) {
-    return absl::OkStatus();
-  }
-  dim_tile.Simplify(tiling_space, constraints);
-  if (dim_tile.stride.IsConstantValue(1)) {
-    return absl::OkStatus();
-  }
-  if (!tiling_space.IsSymbolic()) {
-    return absl::UnimplementedError(
-        absl::StrCat("Non-unit stride on ", hlo.ToString()));
-  }
-  std::optional<SymbolicExpr> remapped_stride =
-      ConvertTileExprToTileSizeExpr(dim_tile.stride, tiling_space);
-  if (!remapped_stride.has_value()) {
-    return absl::OkStatus();
-  }
-  std::optional<SymbolicExpr> remapped_size =
-      ConvertTileExprToTileSizeExpr(dim_tile.size, tiling_space);
-  if (!remapped_size.has_value()) {
-    return absl::OkStatus();
-  }
-  ConstraintExpression constraint =
-      ConstraintExpression({*remapped_size, Interval{1, 1}}) ||
-      ConstraintExpression({*remapped_stride, Interval{1, 1}});
-  constraint.Simplify();
-  tiling_space.AddConstraint(constraint);
-  dim_tile.stride = CreateSymbolicConstant(1, dim_tile.stride.GetContext());
-  return absl::OkStatus();
 }
 
 // Calculates the required input tile for a ReduceScatter operation.
