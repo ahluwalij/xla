@@ -816,8 +816,8 @@ xla_cc_test(
         "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",
         "//xla/service:buffer_value",
         "//xla/stream_executor:gpu_device_info_for_tests",
-        "//xla/tsl/platform:status_matchers",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -3270,7 +3270,7 @@ cc_library(
         "//xla/hlo/ir:dfs_hlo_visitor_with_default",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/utils:hlo_invariants",
         "//xla/service:hlo_creation_utils",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
